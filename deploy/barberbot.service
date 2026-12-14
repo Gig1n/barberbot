@@ -1,0 +1,15 @@
+[Unit]
+Description=Barber Lab Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=barberbot
+WorkingDirectory=/opt/barberbot
+ExecStart=/opt/barberbot/venv/bin/python bot.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

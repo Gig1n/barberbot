@@ -28,6 +28,18 @@ python bot.py
 
 Перед першим запуском створи файл `.env` за зразком `.env.example`.
 
+## Сервер (Ubuntu)
+
+Перше налаштування (від root):
+```
+git clone https://github.com/Gig1n/barberbot.git /opt/barberbot
+bash /opt/barberbot/deploy/setup.sh
+```
+Потім скопіювати `.env` у `/opt/barberbot/` і запустити: `systemctl start barberbot`.
+
+Оновлення після змін у коді: `bash /opt/barberbot/deploy/update.sh`
+Логи: `journalctl -u barberbot -f`
+
 ## Файли
 
 - `bot.py` — клієнтська частина і запуск.
