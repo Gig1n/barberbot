@@ -19,6 +19,8 @@ from config import BUSINESS, DAYS_AHEAD, MASTERS, SERVICES
 
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MAX_TEXT_LEN = 500
+ATTEMPT_TIMEOUT_SEC = 12
+ATTEMPTS = 2
 
 # Захист ключа в публічному демо: не більше стількох AI-запитів від людини за годину.
 LIMIT_PER_HOUR = 20
@@ -122,19 +124,42 @@ async def _call_gemini(prompt: str) -> str:
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
     }
-    timeout = aiohttp.ClientTimeout(total=45)
-    async with aiohttp.ClientSession(timeout=timeout) as s:
-        for attempt in range(3):
-            async with s.post(API_URL.format(model=model), json=body,
-                              headers={"x-goog-api-key": key}) as r:
-                if r.status in (429, 500, 502, 503, 504) and attempt < 2:
-                    await asyncio.sleep(1.5 * (attempt + 1))
-                    continue
-                data = await r.json(content_type=None)
-                if r.status != 200:
-                    raise RuntimeError(f"Gemini {r.status}: {str(data)[:300]}")
-                return data["candidates"][0]["content"]["parts"][0]["text"]
-    raise RuntimeError("Gemini не відповів")
+    # Безкоштовний ключ інколи «зависає». Не чекаємо довго — краще швидко спробувати ще раз.
+    timeout = aiohttp.ClientTimeout(total=ATTEMPT_TIMEOUT_SEC)
+    last_error = None
+    for attempt in range(ATTEMPTS):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as s:
+                async with s.post(API_URL.format(model=model), json=body,
+                                  headers={"x-goog-api-key": key}) as r:
+                    data = await r.json(content_type=None)
+                    if r.status == 200:
+                        return data["candidates"][0]["content"]["parts"][0]["text"]
+                    last_error = RuntimeError(f"Gemini {r.status}: {str(data)[:300]}")
+                    if r.status not in (429, 500, 502, 503, 504):
+                        break  # помилка в запиті — повтор не допоможе
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+            last_error = e
+            logging.warning("AI: спроба %s не вдалася (%s)", attempt + 1, type(e).__name__)
+        await asyncio.sleep(1)
+    raise last_error or RuntimeError("Gemini не відповів")
+
+
+# Коротка відповідь на питання «Яка послуга?» — розпізнаємо без AI.
+_SERVICE_WORDS = [
+    ("combo", r"(стриж\w*|підстриг\w*).*(бород\w*)|(бород\w*).*(стриж\w*)|комбо"),
+    ("kids", r"дитяч\w*|дитин\w*|синов\w*|сина\b|малого|малому"),
+    ("beard", r"бород\w*"),
+    ("cut", r"стриж\w*|підстриг\w*|постриг\w*|зачіск\w*"),
+]
+
+
+def local_service(text: str) -> str | None:
+    t = text.lower()
+    for sid, pattern in _SERVICE_WORDS:
+        if sid in SERVICES and re.search(pattern, t):
+            return sid
+    return None
 
 
 def _hhmm(v) -> str | None:
@@ -179,12 +204,22 @@ async def understand(text: str, now: datetime, prev: Intent | None = None) -> In
     """Головна функція: текст клієнта (+ попередній запит у розмові) → Intent."""
     if not enabled():
         return None
+    sid = local_service(text)
+    # Бот щойно спитав послугу, а клієнт відповів коротко («стрижка») — AI не потрібен.
+    if prev and not prev.service and sid and len(text.split()) <= 4:
+        return merge(Intent(kind="book", service=sid), prev)
     try:
         raw_text = await _call_gemini(_prompt(text[:MAX_TEXT_LEN], now, prev))
         raw_text = raw_text.strip().removeprefix("```json").removeprefix("```").removesuffix("```")
-        it = normalize(json.loads(raw_text), now)
-    except Exception:
-        logging.exception("AI: не вдалося розібрати повідомлення")
+        raw = json.loads(raw_text)
+        if isinstance(raw, list) and raw:
+            raw = raw[0]
+        it = normalize(raw, now)
+    except Exception as e:
+        logging.warning("AI: не вдалося розібрати повідомлення: %r", e)
+        # Запасний варіант: у тексті є назва послуги — продовжуємо запис і без AI.
+        if sid:
+            return merge(Intent(kind="book", service=sid), prev)
         return None
     return merge(it, prev)
 
