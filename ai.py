@@ -38,6 +38,8 @@ class Intent:
     time_from: str | None = None        # "18:00"
     time_to: str | None = None
     answer: str | None = None           # відповідь на питання (лише з фактів)
+    new_request: bool = False           # новий запит, а не уточнення попереднього
+    show_options: bool = False          # клієнт питає «коли вільно?» — показати варіанти
 
 
 def enabled() -> bool:
@@ -97,7 +99,9 @@ def _prompt(text: str, now: datetime, prev: "Intent | None" = None) -> str:
   "dates": ["YYYY-MM-DD", ...],
   "time_from": "HH:MM" або null,
   "time_to": "HH:MM" або null,
-  "answer": текст або null
+  "answer": текст або null,
+  "new_request": true або false,
+  "show_options": true або false
 }}
 
 Правила:
@@ -112,6 +116,11 @@ def _prompt(text: str, now: datetime, prev: "Intent | None" = None) -> str:
   відповідь українською ЛИШЕ на основі фактів вище. Якщо фактів бракує — порадь зателефонувати.
 - "my_bookings" — хоче подивитися, перенести чи скасувати свій запис.
 - "other" — усе інше; у "answer" коротко й привітно поясни, що ти допомагаєш із записом.
+- "new_request": true, якщо клієнт починає новий запит (вітається, «хочу записатися…»,
+  називає іншу послугу чи майстра без звʼязку з попереднім). false — якщо уточнює попередній
+  («а на 12?», «стрижка», «давай до Андрія», «так, у суботу»). Якщо попереднього запиту немає — true.
+- "show_options": true, якщо клієнт питає, який час вільний, або просить варіанти
+  («коли вільно?», «які є години?», «що є на завтра?»). Тоді не обирай конкретний час за нього.
 - Ніколи не вигадуй ціни, послуги, знижки чи вільний час.
 
 Повідомлення клієнта: \"\"\"{text}\"\"\""""
@@ -195,6 +204,8 @@ def normalize(raw: dict, now: datetime) -> Intent:
     it.days.sort()
 
     it.time_from, it.time_to = _hhmm(raw.get("time_from")), _hhmm(raw.get("time_to"))
+    it.new_request = raw.get("new_request") is True
+    it.show_options = raw.get("show_options") is True
     ans = raw.get("answer")
     it.answer = ans.strip()[:800] if isinstance(ans, str) and ans.strip() else None
     return it
@@ -226,8 +237,8 @@ async def understand(text: str, now: datetime, prev: Intent | None = None) -> In
 
 def merge(new: Intent, prev: Intent | None) -> Intent:
     """Страховка поверх моделі: чого немає в новому запиті, беремо з попереднього."""
-    if not prev or new.kind != "book":
-        return new
+    if not prev or new.kind != "book" or new.new_request:
+        return new   # новий запит — старі побажання не підтягуємо
     new.service = new.service or prev.service
     if new.master == "any" and prev.master != "any":
         new.master = prev.master

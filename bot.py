@@ -443,7 +443,7 @@ def exact_pick(it: ai.Intent):
     у названі дні, а якщо день не названо — у найближчий день, коли цей час вільний.
     Повертає (день, час, майстер) або None.
     """
-    if not (it.time_from and it.time_from == it.time_to):
+    if it.show_options or not (it.time_from and it.time_from == it.time_to):
         return None
     for d in it.days or upcoming_days(now()):
         free = slots_for(it.service, it.master, d)
