@@ -438,10 +438,14 @@ NO = re.compile(r"(ні|нет|no|не треба|скасуй|скасуват�
 
 
 def exact_pick(it: ai.Intent):
-    """Якщо клієнт назвав конкретний день і час, і вони вільні — повертає (день, час, майстер)."""
-    if not (it.days and it.time_from and it.time_from == it.time_to):
+    """
+    Клієнт назвав конкретний час («на 18:00») — шукаємо, коли він вільний:
+    у названі дні, а якщо день не названо — у найближчий день, коли цей час вільний.
+    Повертає (день, час, майстер) або None.
+    """
+    if not (it.time_from and it.time_from == it.time_to):
         return None
-    for d in it.days:
+    for d in it.days or upcoming_days(now()):
         free = slots_for(it.service, it.master, d)
         if it.time_from in free:
             return d, it.time_from, free[it.time_from]
