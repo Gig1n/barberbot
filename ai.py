@@ -68,14 +68,25 @@ def _facts() -> str:
     return "\n".join(lines)
 
 
-def _prompt(text: str, now: datetime) -> str:
+def _context_text(prev: "Intent | None") -> str:
+    if not prev:
+        return ""
+    parts = [f"послуга={prev.service or 'не вказано'}", f"майстер={prev.master}",
+             "дати=" + (", ".join(d.isoformat() for d in prev.days) or "не вказано"),
+             f"час з {prev.time_from or '—'} до {prev.time_to or '—'}"]
+    return ("\nПопередній запит клієнта в цій розмові: " + "; ".join(parts) + ".\n"
+            "Нове повідомлення може його уточнювати («а на 12?», «стрижка», «давай до Андрія»). "
+            "Тоді поверни ПОВНИЙ оновлений запит: поєднай попереднє з новим, нове має пріоритет.\n")
+
+
+def _prompt(text: str, now: datetime, prev: "Intent | None" = None) -> str:
     return f"""Ти — помічник барбершопу в Telegram. Розбери повідомлення клієнта.
 
 Зараз: {WEEKDAYS_FULL[now.weekday()]}, {now:%Y-%m-%d %H:%M} (Київ).
 Записатися можна на найближчі {DAYS_AHEAD} днів.
 
 {_facts()}
-
+{_context_text(prev)}
 Поверни ЛИШЕ JSON такого вигляду:
 {{
   "intent": "book" | "question" | "my_bookings" | "other",
@@ -162,17 +173,52 @@ def normalize(raw: dict, now: datetime) -> Intent:
     return it
 
 
-async def understand(text: str, now: datetime) -> Intent | None:
-    """Головна функція: текст клієнта → Intent. None, якщо AI недоступний."""
+async def understand(text: str, now: datetime, prev: Intent | None = None) -> Intent | None:
+    """Головна функція: текст клієнта (+ попередній запит у розмові) → Intent."""
     if not enabled():
         return None
     try:
-        raw_text = await _call_gemini(_prompt(text[:MAX_TEXT_LEN], now))
+        raw_text = await _call_gemini(_prompt(text[:MAX_TEXT_LEN], now, prev))
         raw_text = raw_text.strip().removeprefix("```json").removeprefix("```").removesuffix("```")
-        return normalize(json.loads(raw_text), now)
+        it = normalize(json.loads(raw_text), now)
     except Exception:
         logging.exception("AI: не вдалося розібрати повідомлення")
         return None
+    return merge(it, prev)
+
+
+def merge(new: Intent, prev: Intent | None) -> Intent:
+    """Страховка поверх моделі: чого немає в новому запиті, беремо з попереднього."""
+    if not prev or new.kind != "book":
+        return new
+    new.service = new.service or prev.service
+    if new.master == "any" and prev.master != "any":
+        new.master = prev.master
+    if new.service and new.master != "any" and new.service not in MASTERS[new.master]["services"]:
+        new.master = "any"
+    if not new.days:
+        new.days = list(prev.days)
+    if not new.time_from and not new.time_to:
+        new.time_from, new.time_to = prev.time_from, prev.time_to
+    return new
+
+
+# Контекст розмови зберігаємо у стані бота як словник; через 30 хв він «забувається».
+CONTEXT_TTL_SEC = 30 * 60
+
+
+def to_dict(it: Intent) -> dict:
+    return {"service": it.service, "master": it.master, "days": [d.isoformat() for d in it.days],
+            "time_from": it.time_from, "time_to": it.time_to, "ts": _time.time()}
+
+
+def from_dict(d: dict | None, now: datetime) -> Intent | None:
+    if not d or _time.time() - d.get("ts", 0) > CONTEXT_TTL_SEC:
+        return None
+    days = [date.fromisoformat(x) for x in d.get("days", [])]
+    return Intent(kind="book", service=d.get("service"), master=d.get("master") or "any",
+                  days=[x for x in days if x >= now.date()],
+                  time_from=d.get("time_from"), time_to=d.get("time_to"))
 
 
 def pick_slots(free_by_day: dict[date, dict[str, str]], it: Intent, limit: int = 8):

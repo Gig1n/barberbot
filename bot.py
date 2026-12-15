@@ -219,35 +219,37 @@ async def pick_day(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("t:"))
 async def pick_time(cb: CallbackQuery, state: FSMContext):
-    await select_time(cb, state, cb.data[2:])
-
-
-async def select_time(cb: CallbackQuery, state: FSMContext, t: str):
-    """Спільний крок для кнопок і AI: перевіряємо, що час ще вільний, і йдемо до контакту."""
-    data = await state.get_data()
-    if "day" not in data:
+    if "day" not in await state.get_data():
         return await restart(cb, state)
+    await select_time(cb.message, cb.from_user.id, state, cb.data[2:])
+    await cb.answer()
+
+
+async def select_time(target: Message, user_id: int, state: FSMContext, t: str):
+    """
+    Спільний крок для кнопок і AI: перевіряємо, що час ще вільний, і йдемо до контакту.
+    target — повідомлення бота, яке замінюємо на підсумок вибору.
+    """
+    data = await state.get_data()
     d = date.fromisoformat(data["day"])
     free = slots_for(data["service"], data["master_choice"], d)
     if t not in free:
         text, kb = times_screen(data["service"], data["master_choice"], d)
-        await cb.message.edit_text("Цей час щойно зайняли. " + text, reply_markup=kb)
-        return await cb.answer()
+        return await target.edit_text("Цей час щойно зайняли. " + text, reply_markup=kb)
 
     h, m = map(int, t.split(":"))
     start = datetime.combine(d, time(h, m), TZ)
     await state.update_data(master=free[t], start=start.isoformat())
     data = await state.get_data()
-    await cb.message.edit_text("Ви обрали:\n\n" + summary(data))
-    await cb.answer()
+    await target.edit_text("Ви обрали:\n\n" + summary(data))
 
-    known = db.last_contact(cb.from_user.id)
+    known = db.last_contact(user_id)
     if known:
         await state.update_data(name=known[0], phone=known[1])
-        await ask_confirm(cb.message, state)
+        await ask_confirm(target, state)
     else:
         await state.set_state(Booking.contact)
-        await cb.message.answer(
+        await target.answer(
             "Залиште номер телефону, щоб майстер міг з вами зв'язатися. "
             "Натисніть кнопку нижче або напишіть номер.",
             reply_markup=contact_kb(),
@@ -288,33 +290,38 @@ async def ask_confirm(msg: Message, state: FSMContext):
     kb.button(text="✅ Підтвердити", callback_data="confirm")
     kb.button(text="✖️ Скасувати", callback_data="abort")
     await msg.answer(
-        summary(data) + f"\n\nКонтакт: {escape(data['name'])}, {data['phone']}\n\nПідтверджуєте запис?",
+        summary(data) + f"\n\nКонтакт: {escape(data['name'])}, {data['phone']}\n\n"
+        "Підтверджуєте запис? Можна натиснути кнопку або просто написати «так».",
         reply_markup=kb.as_markup(),
     )
 
 
 @router.callback_query(F.data == "confirm")
 async def confirm(cb: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    if "phone" not in data:
+    if "phone" not in await state.get_data():
         return await restart(cb, state)
+    ok = await do_confirm(cb.bot, cb.from_user.id, state, cb.message.edit_text)
+    await cb.answer("Записано!" if ok else None)
+
+
+async def do_confirm(bot: Bot, user_id: int, state: FSMContext, show) -> bool:
+    """Зберігає запис. show(text, reply_markup=...) — як показати результат (змінити чи надіслати)."""
+    data = await state.get_data()
     start = datetime.fromisoformat(data["start"])
     end = start + timedelta(minutes=SERVICES[data["service"]][2])
-    booking_id = db.add_booking(cb.from_user.id, data["name"], data["phone"],
+    booking_id = db.add_booking(user_id, data["name"], data["phone"],
                                 data["service"], data["master"], start, end)
     if booking_id is None:
         text, kb = times_screen(data["service"], data["master_choice"], start.date())
-        await cb.message.edit_text("Ой, цей час щойно зайняли 😔 " + text, reply_markup=kb)
-        return await cb.answer()
+        await show("Ой, цей час щойно зайняли 😔 " + text, reply_markup=kb)
+        return False
 
     await state.clear()
-    await cb.message.edit_text(
-        "✅ <b>Ви записані!</b>\n\n" + summary(data) +
-        "\n\nМи нагадаємо про візит. Змінити чи скасувати запис можна в меню «🗓 Мої записи»."
-    )
-    await cb.answer("Записано!")
+    await show("✅ <b>Ви записані!</b>\n\n" + summary(data) +
+               "\n\nМи нагадаємо про візит. Змінити чи скасувати запис можна в меню «🗓 Мої записи».")
     b = db.get(booking_id, TZ)
-    await notify_admins(cb.bot, "🆕 <b>Новий запис</b>\n" + booking_line(b) + "\n" + client_line(b))
+    await notify_admins(bot, "🆕 <b>Новий запис</b>\n" + booking_line(b) + "\n" + client_line(b))
+    return True
 
 
 @router.callback_query(F.data == "abort")
@@ -379,15 +386,28 @@ def ai_slots_screen(it: ai.Intent):
 async def free_text(msg: Message, state: FSMContext):
     """Будь-який текст поза кроками запису: пробуємо зрозуміти його через AI."""
     menu = main_menu(msg.from_user.id)
-    if msg.text.startswith("/") or not ai.enabled():
+    if msg.text.startswith("/"):
         return await msg.answer(FALLBACK, reply_markup=menu)
+    # Клієнт на кроці підтвердження відповів текстом «так» / «ні».
+    data = await state.get_data()
+    if data.get("phone") and data.get("start"):
+        answer = msg.text.strip().lower()
+        if YES.fullmatch(answer):
+            return await do_confirm(msg.bot, msg.from_user.id, state, msg.answer)
+        if NO.fullmatch(answer):
+            await state.clear()
+            return await msg.answer("Запис скасовано. Щоб почати знову, натисніть «📅 Записатися».")
+    if not ai.enabled():
+        return await msg.answer(FALLBACK, reply_markup=menu)
+
     if not ai.allowed(msg.from_user.id):
         return await msg.answer("Забагато запитів за годину 🙈 Скористайтеся, будь ласка, кнопками меню.",
                                 reply_markup=menu)
 
     # Одразу показуємо, що повідомлення прийняте, а потім замінюємо цей текст на відповідь.
     wait = await msg.answer("🤖 Секунду, розбираю ваше повідомлення…")
-    it = await ai.understand(msg.text, now())
+    prev = ai.from_dict(data.get("ai"), now())
+    it = await ai.understand(msg.text, now(), prev)
     if it is None:
         return await wait.edit_text("Не вдалося розібрати повідомлення 🙈 " + FALLBACK)
 
@@ -401,33 +421,54 @@ async def free_text(msg: Message, state: FSMContext):
         text = escape(it.answer or "Я допомагаю записатися до барбершопу. Напишіть, коли вам зручно 🙂")
         return await wait.edit_text(text, reply_markup=kb.as_markup())
 
-    # kind == "book"
+    # kind == "book": запам'ятовуємо запит, щоб наступне повідомлення могло його уточнити
+    await state.update_data(ai=ai.to_dict(it))
     if not it.service:
-        await state.update_data(ai={"master": it.master, "days": [d.isoformat() for d in it.days],
-                                    "time_from": it.time_from, "time_to": it.time_to})
         kb = InlineKeyboardBuilder()
         for sid, (name, price, _) in SERVICES.items():
             kb.button(text=f"{name} · {price} грн", callback_data=f"ais:{sid}")
         kb.adjust(1)
         return await wait.edit_text("🤖 Із радістю запишу! Яка послуга потрібна?", reply_markup=kb.as_markup())
 
+    await show_ai_result(wait, msg.from_user.id, state, it)
+
+
+YES = re.compile(r"(так|да|ок|окей|ok|ага|добре|підтверджую|підтвердити|згоден|згодна|yes|\+|👍)[.!) ]*")
+NO = re.compile(r"(ні|нет|no|не треба|скасуй|скасувати|відміна)[.!) ]*")
+
+
+def exact_pick(it: ai.Intent):
+    """Якщо клієнт назвав конкретний день і час, і вони вільні — повертає (день, час, майстер)."""
+    if not (it.days and it.time_from and it.time_from == it.time_to):
+        return None
+    for d in it.days:
+        free = slots_for(it.service, it.master, d)
+        if it.time_from in free:
+            return d, it.time_from, free[it.time_from]
+    return None
+
+
+async def show_ai_result(target: Message, user_id: int, state: FSMContext, it: ai.Intent):
+    """Точний вільний час — одразу до підтвердження; інакше — варіанти кнопками."""
+    pick = exact_pick(it)
+    if pick:
+        d, t, mid = pick
+        await state.update_data(service=it.service, master_choice=mid, day=d.isoformat())
+        return await select_time(target, user_id, state, t)
     text, kb = ai_slots_screen(it)
-    await wait.edit_text(text, reply_markup=kb)
+    await target.edit_text(text, reply_markup=kb)
 
 
 @router.callback_query(F.data.startswith("ais:"))
 async def ai_service_chosen(cb: CallbackQuery, state: FSMContext):
     """Клієнт не назвав послугу — обрав її кнопкою, решту побажань беремо із запам'ятованого."""
     sid = cb.data.split(":")[1]
-    saved = (await state.get_data()).get("ai") or {}
-    it = ai.Intent(kind="book", service=sid, master=saved.get("master", "any"),
-                   days=[date.fromisoformat(d) for d in saved.get("days", [])
-                         if date.fromisoformat(d) >= now().date()],
-                   time_from=saved.get("time_from"), time_to=saved.get("time_to"))
-    if it.master != "any" and sid not in MASTERS.get(it.master, {}).get("services", []):
+    it = ai.from_dict((await state.get_data()).get("ai"), now()) or ai.Intent(kind="book")
+    it.service = sid
+    if it.master != "any" and sid not in MASTERS[it.master]["services"]:
         it.master = "any"
-    text, kb = ai_slots_screen(it)
-    await cb.message.edit_text(text, reply_markup=kb)
+    await state.update_data(ai=ai.to_dict(it))
+    await show_ai_result(cb.message, cb.from_user.id, state, it)
     await cb.answer()
 
 
@@ -438,8 +479,9 @@ async def ai_slot_chosen(cb: CallbackQuery, state: FSMContext):
         assert sid in SERVICES and mid in MASTERS
     except (ValueError, AssertionError):
         return await restart(cb, state)
-    await state.set_data({"service": sid, "master_choice": mid, "day": d})
-    await select_time(cb, state, f"{hhmm[:2]}:{hhmm[2:]}")
+    await state.update_data(service=sid, master_choice=mid, day=d)
+    await select_time(cb.message, cb.from_user.id, state, f"{hhmm[:2]}:{hhmm[2:]}")
+    await cb.answer()
 
 
 @router.callback_query(F.data == "go:book")
