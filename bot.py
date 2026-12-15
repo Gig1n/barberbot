@@ -22,7 +22,7 @@ from html import escape
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (CallbackQuery, InlineKeyboardButton, KeyboardButton,
@@ -30,6 +30,7 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, KeyboardButton,
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import admin
+import ai
 import db
 import reminders
 from common import (ADMIN_IDS, BTN_BOOK, BTN_INFO, BTN_MY, TZ, booking_line,
@@ -134,6 +135,9 @@ async def start(msg: Message, state: FSMContext):
     text = (f"Привіт! Це бот <b>{BUSINESS['name']}</b> 💈\n"
             f"{BUSINESS['about']}\n\n"
             "Тут можна записатися на зручний час без дзвінків і переписок.")
+    if ai.enabled():
+        text += ("\n\n💬 Можна просто написати, як вам зручно, наприклад: "
+                 "<i>«завтра після 18 до Макса на стрижку»</i> або <i>«скільки коштує борода?»</i>")
     if is_admin(msg.from_user.id):
         text += ("\n\n<i>Ви власник: кнопки «Сьогодні», «Завтра» і «Закрити час» "
                  "внизу видно лише вам.</i>")
@@ -215,10 +219,14 @@ async def pick_day(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("t:"))
 async def pick_time(cb: CallbackQuery, state: FSMContext):
+    await select_time(cb, state, cb.data[2:])
+
+
+async def select_time(cb: CallbackQuery, state: FSMContext, t: str):
+    """Спільний крок для кнопок і AI: перевіряємо, що час ще вільний, і йдемо до контакту."""
     data = await state.get_data()
     if "day" not in data:
         return await restart(cb, state)
-    t = cb.data[2:]
     d = date.fromisoformat(data["day"])
     free = slots_for(data["service"], data["master_choice"], d)
     if t not in free:
@@ -330,9 +338,119 @@ async def back(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
+# ---------- AI: запис звичайним текстом ----------
+
+FALLBACK = "Скористайтеся кнопками меню внизу 👇"
+
+
+def ai_slots_screen(it: ai.Intent):
+    """Вільні варіанти під побажання клієнта, кнопками."""
+    sid = it.service
+    days = it.days or upcoming_days(now())
+    free = {}
+    for d in days:
+        s = slots_for(sid, it.master, d)
+        if s:
+            free[d] = s
+
+    who = MASTERS[it.master]["name_to"] if it.master != "any" else "будь-якого майстра"
+    when = ", ".join(short_day(d).lower() for d in it.days) if it.days else "найближчі дні"
+    if it.time_from and it.time_from == it.time_to:
+        when += f", о {it.time_from}"
+    elif it.time_from or it.time_to:
+        when += "," + (f" з {it.time_from}" if it.time_from else "") + (f" до {it.time_to}" if it.time_to else "")
+    head = f"🤖 Зрозумів: <b>{SERVICES[sid][0]}</b> до {who}, {when}."
+
+    kb = InlineKeyboardBuilder()
+    if not free:
+        kb.row(InlineKeyboardButton(text="Обрати інший день", callback_data=f"svc:{sid}"))
+        return head + "\n\nНа ці дні вільного часу вже немає 😔", kb.as_markup()
+
+    slots, exact = ai.pick_slots(free, it)
+    for d, t, mid in slots:
+        kb.row(InlineKeyboardButton(text=f"{short_day(d)} · {t} · {MASTERS[mid]['name']}",
+                                    callback_data=f"ai:{sid}:{d.isoformat()}:{t.replace(':', '')}:{mid}"))
+    kb.row(InlineKeyboardButton(text="Інший час — кнопками", callback_data=f"svc:{sid}"))
+    note = "Ось вільні варіанти:" if exact else "Точно під ваш запит вільного часу немає. Ось найближчі варіанти:"
+    return f"{head}\n\n{note}", kb.as_markup()
+
+
+@router.message(StateFilter(None), F.text)
+async def free_text(msg: Message, state: FSMContext):
+    """Будь-який текст поза кроками запису: пробуємо зрозуміти його через AI."""
+    menu = main_menu(msg.from_user.id)
+    if msg.text.startswith("/") or not ai.enabled():
+        return await msg.answer(FALLBACK, reply_markup=menu)
+    if not ai.allowed(msg.from_user.id):
+        return await msg.answer("Забагато запитів за годину 🙈 Скористайтеся, будь ласка, кнопками меню.",
+                                reply_markup=menu)
+
+    await msg.bot.send_chat_action(msg.chat.id, "typing")
+    it = await ai.understand(msg.text, now())
+    if it is None:
+        return await msg.answer("Не вдалося розібрати повідомлення 🙈 " + FALLBACK, reply_markup=menu)
+
+    if it.kind == "my_bookings":
+        return await my_bookings(msg)
+
+    if it.kind in ("question", "other"):
+        kb = InlineKeyboardBuilder()
+        kb.button(text="📅 Записатися", callback_data="go:book")
+        text = escape(it.answer or "Я допомагаю записатися до барбершопу. Напишіть, коли вам зручно 🙂")
+        return await msg.answer(text, reply_markup=kb.as_markup())
+
+    # kind == "book"
+    if not it.service:
+        await state.update_data(ai={"master": it.master, "days": [d.isoformat() for d in it.days],
+                                    "time_from": it.time_from, "time_to": it.time_to})
+        kb = InlineKeyboardBuilder()
+        for sid, (name, price, _) in SERVICES.items():
+            kb.button(text=f"{name} · {price} грн", callback_data=f"ais:{sid}")
+        kb.adjust(1)
+        return await msg.answer("🤖 Із радістю запишу! Яка послуга потрібна?", reply_markup=kb.as_markup())
+
+    text, kb = ai_slots_screen(it)
+    await msg.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("ais:"))
+async def ai_service_chosen(cb: CallbackQuery, state: FSMContext):
+    """Клієнт не назвав послугу — обрав її кнопкою, решту побажань беремо із запам'ятованого."""
+    sid = cb.data.split(":")[1]
+    saved = (await state.get_data()).get("ai") or {}
+    it = ai.Intent(kind="book", service=sid, master=saved.get("master", "any"),
+                   days=[date.fromisoformat(d) for d in saved.get("days", [])
+                         if date.fromisoformat(d) >= now().date()],
+                   time_from=saved.get("time_from"), time_to=saved.get("time_to"))
+    if it.master != "any" and sid not in MASTERS.get(it.master, {}).get("services", []):
+        it.master = "any"
+    text, kb = ai_slots_screen(it)
+    await cb.message.edit_text(text, reply_markup=kb)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("ai:"))
+async def ai_slot_chosen(cb: CallbackQuery, state: FSMContext):
+    try:
+        _, sid, d, hhmm, mid = cb.data.split(":")
+        assert sid in SERVICES and mid in MASTERS
+    except (ValueError, AssertionError):
+        return await restart(cb, state)
+    await state.set_data({"service": sid, "master_choice": mid, "day": d})
+    await select_time(cb, state, f"{hhmm[:2]}:{hhmm[2:]}")
+
+
+@router.callback_query(F.data == "go:book")
+async def go_book(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = services_screen()
+    await cb.message.answer(text, reply_markup=kb)
+    await cb.answer()
+
+
 @router.message()
 async def fallback(msg: Message):
-    await msg.answer("Скористайтеся кнопками меню внизу 👇", reply_markup=main_menu(msg.from_user.id))
+    await msg.answer(FALLBACK, reply_markup=main_menu(msg.from_user.id))
 
 
 # ---------- запуск ----------

@@ -1,0 +1,202 @@
+"""
+AI-помічник: розуміє звичайний текст клієнта через Gemini.
+
+Gemini лише розбирає, ЩО хоче людина (послуга, майстер, дні, час).
+Вільні слоти рахує наш код — модель ніколи не вигадує час чи ціни.
+"""
+import asyncio
+import json
+import logging
+import os
+import re
+import time as _time
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+
+import aiohttp
+
+from config import BUSINESS, DAYS_AHEAD, MASTERS, SERVICES
+
+API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+MAX_TEXT_LEN = 500
+
+# Захист ключа в публічному демо: не більше стількох AI-запитів від людини за годину.
+LIMIT_PER_HOUR = 20
+_usage: dict[int, list[float]] = {}
+
+WEEKDAYS_FULL = ["понеділок", "вівторок", "середа", "четвер", "пʼятниця", "субота", "неділя"]
+
+
+@dataclass
+class Intent:
+    kind: str = "other"                 # book / question / my_bookings / other
+    service: str | None = None
+    master: str = "any"
+    days: list[date] = field(default_factory=list)
+    time_from: str | None = None        # "18:00"
+    time_to: str | None = None
+    answer: str | None = None           # відповідь на питання (лише з фактів)
+
+
+def enabled() -> bool:
+    return bool(os.getenv("GEMINI_API_KEY"))
+
+
+def allowed(user_id: int) -> bool:
+    """Рахує запити користувача; False, якщо ліміт за годину вичерпано."""
+    now = _time.time()
+    recent = [t for t in _usage.get(user_id, []) if now - t < 3600]
+    if len(recent) >= LIMIT_PER_HOUR:
+        _usage[user_id] = recent
+        return False
+    recent.append(now)
+    _usage[user_id] = recent
+    return True
+
+
+def _facts() -> str:
+    """Усе, що модель має знати про заклад. Відповідати можна лише з цього."""
+    lines = [f"Заклад: {BUSINESS['name']}. {BUSINESS['about']}",
+             f"Адреса: {BUSINESS['address']}. Телефон: {BUSINESS['phone']}.", "Послуги:"]
+    for sid, (name, price, dur) in SERVICES.items():
+        lines.append(f"- id={sid}: {name}, {price} грн, {dur} хв")
+    lines.append("Майстри:")
+    for mid, m in MASTERS.items():
+        hours = ", ".join(f"{WEEKDAYS_FULL[d]} {h[0]}–{h[1]}" for d, h in sorted(m["hours"].items()))
+        services = ", ".join(SERVICES[s][0] for s in m["services"])
+        lines.append(f"- id={mid}: {m['name']} (послуги: {services}; графік: {hours})")
+    return "\n".join(lines)
+
+
+def _prompt(text: str, now: datetime) -> str:
+    return f"""Ти — помічник барбершопу в Telegram. Розбери повідомлення клієнта.
+
+Зараз: {WEEKDAYS_FULL[now.weekday()]}, {now:%Y-%m-%d %H:%M} (Київ).
+Записатися можна на найближчі {DAYS_AHEAD} днів.
+
+{_facts()}
+
+Поверни ЛИШЕ JSON такого вигляду:
+{{
+  "intent": "book" | "question" | "my_bookings" | "other",
+  "service": id послуги або null,
+  "master": id майстра або "any",
+  "dates": ["YYYY-MM-DD", ...],
+  "time_from": "HH:MM" або null,
+  "time_to": "HH:MM" або null,
+  "answer": текст або null
+}}
+
+Правила:
+- "book" — людина хоче записатися (навіть якщо не назвала все). Відносні дати
+  («завтра», «у пʼятницю», «на вихідних») переведи в конкретні дати. Якщо день не названо — dates = [].
+- Час: «після шостої» → time_from "18:00"; «до обіду» → time_to "13:00"; «зранку» → "10:00"–"12:00";
+  «ввечері» → "17:00"–"21:00"; конкретний час «о 15:30» → time_from = time_to = "15:30".
+- Послугу визнач за змістом («підстригтись» → стрижка; «стрижка і борода» → комбо). Не впевнений — null.
+- "question" — питання про ціни, адресу, графік, послуги. У "answer" дай коротку ввічливу
+  відповідь українською ЛИШЕ на основі фактів вище. Якщо фактів бракує — порадь зателефонувати.
+- "my_bookings" — хоче подивитися, перенести чи скасувати свій запис.
+- "other" — усе інше; у "answer" коротко й привітно поясни, що ти допомагаєш із записом.
+- Ніколи не вигадуй ціни, послуги, знижки чи вільний час.
+
+Повідомлення клієнта: \"\"\"{text}\"\"\""""
+
+
+async def _call_gemini(prompt: str) -> str:
+    key = os.getenv("GEMINI_API_KEY")
+    model = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+    }
+    timeout = aiohttp.ClientTimeout(total=25)
+    async with aiohttp.ClientSession(timeout=timeout) as s:
+        for attempt in range(3):
+            async with s.post(API_URL.format(model=model), json=body,
+                              headers={"x-goog-api-key": key}) as r:
+                if r.status in (429, 500, 502, 503, 504) and attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                data = await r.json(content_type=None)
+                if r.status != 200:
+                    raise RuntimeError(f"Gemini {r.status}: {str(data)[:300]}")
+                return data["candidates"][0]["content"]["parts"][0]["text"]
+    raise RuntimeError("Gemini не відповів")
+
+
+def _hhmm(v) -> str | None:
+    if isinstance(v, str) and re.fullmatch(r"\d{1,2}:\d{2}", v.strip()):
+        h, m = map(int, v.strip().split(":"))
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return f"{h:02d}:{m:02d}"
+    return None
+
+
+def normalize(raw: dict, now: datetime) -> Intent:
+    """Перевіряє відповідь моделі: усе, чого немає в нашому конфігу, відкидаємо."""
+    it = Intent()
+    kind = raw.get("intent")
+    it.kind = kind if kind in ("book", "question", "my_bookings", "other") else "other"
+
+    sid = raw.get("service")
+    it.service = sid if sid in SERVICES else None
+
+    mid = raw.get("master")
+    it.master = mid if mid in MASTERS else "any"
+    if it.service and it.master != "any" and it.service not in MASTERS[it.master]["services"]:
+        it.master = "any"   # цей майстер такої послуги не робить
+
+    first, last = now.date(), now.date() + timedelta(days=DAYS_AHEAD - 1)
+    for d in raw.get("dates") or []:
+        try:
+            dd = date.fromisoformat(str(d))
+        except ValueError:
+            continue
+        if first <= dd <= last and dd not in it.days:
+            it.days.append(dd)
+    it.days.sort()
+
+    it.time_from, it.time_to = _hhmm(raw.get("time_from")), _hhmm(raw.get("time_to"))
+    ans = raw.get("answer")
+    it.answer = ans.strip()[:800] if isinstance(ans, str) and ans.strip() else None
+    return it
+
+
+async def understand(text: str, now: datetime) -> Intent | None:
+    """Головна функція: текст клієнта → Intent. None, якщо AI недоступний."""
+    if not enabled():
+        return None
+    try:
+        raw_text = await _call_gemini(_prompt(text[:MAX_TEXT_LEN], now))
+        raw_text = raw_text.strip().removeprefix("```json").removeprefix("```").removesuffix("```")
+        return normalize(json.loads(raw_text), now)
+    except Exception:
+        logging.exception("AI: не вдалося розібрати повідомлення")
+        return None
+
+
+def pick_slots(free_by_day: dict[date, dict[str, str]], it: Intent, limit: int = 8):
+    """
+    З усіх вільних слотів обирає ті, що підходять під побажання.
+    Повертає (список (день, час, майстер), чи_точний_збіг).
+    """
+    def mins(hhmm: str) -> int:
+        h, m = map(int, hhmm.split(":"))
+        return h * 60 + m
+
+    lo = mins(it.time_from) if it.time_from else 0
+    hi = mins(it.time_to) if it.time_to else 24 * 60
+    exact_time = it.time_from and it.time_from == it.time_to
+
+    all_slots = [(d, t, mid) for d, slots in sorted(free_by_day.items()) for t, mid in slots.items()]
+    if exact_time:
+        matched = [s for s in all_slots if s[1] == it.time_from]
+    else:
+        matched = [s for s in all_slots if lo <= mins(s[1]) < hi]
+    if matched:
+        return matched[:limit], True
+
+    # Точного збігу немає — показуємо найближчі за часом до побажання.
+    target = lo if it.time_from else (hi if it.time_to else 0)
+    nearest = sorted(all_slots, key=lambda s: (abs(mins(s[1]) - target), s[0]))
+    return sorted(nearest[:limit], key=lambda s: (s[0], s[1])), False
