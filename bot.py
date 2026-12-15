@@ -385,19 +385,21 @@ async def free_text(msg: Message, state: FSMContext):
         return await msg.answer("Забагато запитів за годину 🙈 Скористайтеся, будь ласка, кнопками меню.",
                                 reply_markup=menu)
 
-    await msg.bot.send_chat_action(msg.chat.id, "typing")
+    # Одразу показуємо, що повідомлення прийняте, а потім замінюємо цей текст на відповідь.
+    wait = await msg.answer("🤖 Секунду, розбираю ваше повідомлення…")
     it = await ai.understand(msg.text, now())
     if it is None:
-        return await msg.answer("Не вдалося розібрати повідомлення 🙈 " + FALLBACK, reply_markup=menu)
+        return await wait.edit_text("Не вдалося розібрати повідомлення 🙈 " + FALLBACK)
 
     if it.kind == "my_bookings":
+        await wait.delete()
         return await my_bookings(msg)
 
     if it.kind in ("question", "other"):
         kb = InlineKeyboardBuilder()
         kb.button(text="📅 Записатися", callback_data="go:book")
         text = escape(it.answer or "Я допомагаю записатися до барбершопу. Напишіть, коли вам зручно 🙂")
-        return await msg.answer(text, reply_markup=kb.as_markup())
+        return await wait.edit_text(text, reply_markup=kb.as_markup())
 
     # kind == "book"
     if not it.service:
@@ -407,10 +409,10 @@ async def free_text(msg: Message, state: FSMContext):
         for sid, (name, price, _) in SERVICES.items():
             kb.button(text=f"{name} · {price} грн", callback_data=f"ais:{sid}")
         kb.adjust(1)
-        return await msg.answer("🤖 Із радістю запишу! Яка послуга потрібна?", reply_markup=kb.as_markup())
+        return await wait.edit_text("🤖 Із радістю запишу! Яка послуга потрібна?", reply_markup=kb.as_markup())
 
     text, kb = ai_slots_screen(it)
-    await msg.answer(text, reply_markup=kb)
+    await wait.edit_text(text, reply_markup=kb)
 
 
 @router.callback_query(F.data.startswith("ais:"))

@@ -104,12 +104,12 @@ def _prompt(text: str, now: datetime) -> str:
 
 async def _call_gemini(prompt: str) -> str:
     key = os.getenv("GEMINI_API_KEY")
-    model = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+    model = os.getenv("GEMINI_MODEL") or "gemini-3.1-flash-lite"
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
     }
-    timeout = aiohttp.ClientTimeout(total=25)
+    timeout = aiohttp.ClientTimeout(total=45)
     async with aiohttp.ClientSession(timeout=timeout) as s:
         for attempt in range(3):
             async with s.post(API_URL.format(model=model), json=body,
